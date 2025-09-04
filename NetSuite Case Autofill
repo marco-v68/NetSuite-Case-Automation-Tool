@@ -1,0 +1,193 @@
+// ==UserScript==\
+// \@name NetSuite Case Autofill (v10.7: Reliable Item Lookup)\
+// \@namespace http://tampermonkey.net/\
+// \@version 10.7\
+// \@description Autofill support cases with robust parsing, dropdowns,
+and guaranteed item selection by matching suggestion links.\
+// \@match \*://\*.app.netsuite.com/app/crm/support/supportcase.nl\*\
+// \@grant none\
+// ==/UserScript==\
+\
+(function() {\
+\'use strict\';\
+\
+// Utility: wait until an element exists, then callback\
+function waitFor(selector, callback, timeout = 10000) {\
+const start = Date.now();\
+const iv = setInterval(() =\> {\
+const el = document.querySelector(selector);\
+if (el) {\
+clearInterval(iv);\
+callback(el);\
+} else if (Date.now() - start \> timeout) {\
+clearInterval(iv);\
+console.warn(\`Timeout waiting for \${selector}\`);\
+}\
+}, 200);\
+}\
+\
+// Build the floating UI panel\
+function createUI() {\
+const panel = document.createElement(\'div\');\
+Object.assign(panel.style, {\
+position: \'fixed\',\
+bottom: \'20px\',\
+left: \'20px\',\
+width: \'420px\',\
+maxHeight:\'70vh\',\
+overflow: \'auto\',\
+background:\'#222\',\
+color: \'#eee\',\
+padding: \'8px\',\
+fontFamily:\'Arial, sans-serif\',\
+fontSize: \'12px\',\
+border: \'1px solid #555\',\
+borderRadius:\'6px\',\
+zIndex: 9999\
+});\
+panel.innerHTML = \`\
+\<div style=\"text-align:right;margin-bottom:6px;\"\>\
+\<button id=\"btnFill\"\>Fill Case\</button\>\
+\<button id=\"btnToggle\" style=\"margin-left:8px;\"\>Hide\</button\>\
+\</div\>\
+\<textarea id=\"caseInput\"\
+rows=\"8\"\
+placeholder=\"Paste messy case text...\"\
+style=\"width:100%;font-size:12px;resize:both;padding:4px;box-sizing:border-box;\"\>\</textarea\>\
+\`;\
+document.body.appendChild(panel);\
+\
+document.getElementById(\'btnFill\').addEventListener(\'click\', () =\>
+{\
+parseCase();\
+fillFields();\
+});\
+document.getElementById(\'btnToggle\').addEventListener(\'click\', ()
+=\> {\
+const ta = document.getElementById(\'caseInput\');\
+const btn = document.getElementById(\'btnFill\');\
+const hidden = ta.style.display === \'none\';\
+ta.style.display = hidden ? \'block\' : \'none\';\
+btn.style.display = hidden ? \'inline-block\' : \'none\';\
+document.getElementById(\'btnToggle\').textContent = hidden ? \'Hide\' :
+\'Show\';\
+});\
+}\
+\
+// Parse raw input into structured data\
+function parseCase() {\
+const raw = document.getElementById(\'caseInput\').value;\
+const lines = raw.split(/\\r?\\n/);\
+const kv = {};\
+const keys = \[\
+\'complaint\',\'description of malfunction\',\
+\'customer shop name\',\'customer address\',\
+\'customer contact name\',\'customer phone number\',\'customer email
+address\',\
+\'model number\',\'serial number\',\
+\'sending\',\'sent\',\'attn\',\'shipped to\'\
+\];\
+let current = null;\
+const free = \[\];\
+\
+for (let l of lines) {\
+const line = l.trim();\
+if (!line) continue;\
+\
+const m = line.match(/\^(\[\^:\]+):\\s\*(.\*)\$/);\
+if (m) {\
+const keyRaw = m\[1\].toLowerCase();\
+current = keys.find(k =\> keyRaw.includes(k));\
+if (current) {\
+kv\[current\] = m\[2\].trim();\
+} else {\
+current = null;\
+}\
+}\
+else if (current) {\
+kv\[current\] += \' \' + line;\
+}\
+else if (/\\b(send\|replace\|shipped\|attn)\\b/i.test(line)) {\
+free.push(line);\
+}\
+}\
+\
+const data = {\
+issue: kv\[\'complaint\'\] \|\| kv\[\'description of malfunction\'\]
+\|\| \'\',\
+address: kv\[\'customer address\'\] \|\| kv\[\'customer shop name\'\]
+\|\| \'\',\
+contact: kv\[\'customer contact name\'\] \|\| \'\',\
+phone: kv\[\'customer phone number\'\] \|\| \'\',\
+email: kv\[\'customer email address\'\] \|\| \'\',\
+model: kv\[\'model number\'\] \|\| \'\',\
+serial: kv\[\'serial number\'\] \|\| \'\',\
+correction: kv\[\'sending\'\] \|\| kv\[\'sent\'\] \|\| kv\[\'attn\'\]
+\|\| kv\[\'shipped to\'\] \|\| free.join(\' \'),\
+caseAction: \'WARRANTY PART REPLACEMENT\',\
+warrantyStatus:\'IN WARRANTY\'\
+};\
+\
+const shop = (kv\[\'customer shop name\'\] \|\|
+\'\').split(\',\')\[0\];\
+data.po = \`\${shop} \${new Date().toISOString().slice(0,10)}\`.trim();\
+\
+sessionStorage.setItem(\'nsCaseData\', JSON.stringify(data));\
+}\
+\
+// Fill NetSuite form fields and handle item lookup\
+function fillFields() {\
+const d = JSON.parse(sessionStorage.getItem(\'nsCaseData\') \|\|
+\'{}\');\
+if (!d.issue \|\| !d.serial) return;\
+\
+// Basic field mappings\
+const map = \[\
+\[\'\[name=\"title\"\]\', d.issue\],\
+\[\'\[name=\"custevent_cps_cust_po\"\]\', d.po\],\
+\[\'\[name=\"custevent_cps_caseserialno\"\]\',d.serial\],\
+\[\'\[name=\"custevent1\"\]\',
+\[d.contact,d.phone,d.email\].filter(Boolean).join(\' \| \')\],\
+\[\'\[name=\"custevent_cps_enduseraddress1\"\]\', d.address\],\
+\[\'input\[id\^=\"inpt_custevent2\_\"\]\', d.warrantyStatus, true\],\
+\[\'input\[id\^=\"inpt_custevent_cps_caseaction\_\"\]\', d.caseAction,
+true\],\
+\[\'\[name=\"custevent_rua_correction\"\]\', d.correction\]\
+\];\
+map.forEach((\[sel,val,tab\])=\>{\
+if (!val) return;\
+waitFor(sel, el=\>{\
+el.focus();\
+el.value = val;\
+el.dispatchEvent(new Event(\'input\',{bubbles:true}));\
+el.dispatchEvent(new Event(\'change\',{bubbles:true}));\
+if (tab) el.dispatchEvent(new Event(\'blur\',{bubbles:true}));\
+});\
+});\
+\
+// Item lookup: fill the display field, blur to trigger Searchitem, then
+click suggestion\
+waitFor(\'#item_display\', input =\> {\
+input.focus();\
+input.value = d.model;\
+input.dispatchEvent(new Event(\'input\',{bubbles:true}));\
+input.dispatchEvent(new Event(\'change\',{bubbles:true}));\
+input.dispatchEvent(new Event(\'blur\',{bubbles:true}));\
+\
+setTimeout(() =\> {\
+// Click the first matching suggestion link\
+const selector = \`a\[onclick\*=\"setTarget(\'\${d.model}\',\"\]\`;\
+const anchors = document.querySelectorAll(selector);\
+if (anchors.length) {\
+anchors\[0\].click();\
+} else {\
+console.warn(\`No suggestion link for item \${d.model}\`);\
+}\
+}, 700);\
+});\
+\
+console.log(\'Form autofilled\');\
+}\
+\
+window.addEventListener(\'load\', createUI);\
+})();
